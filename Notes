@@ -1,0 +1,105 @@
+I built generated this document for personal future reference. It summarizes what I have learned about scripting in this project.
+
+---
+
+## 1. The Hidden Engine: What Fusion Calculates vs. What It Shows
+
+Behind the scenes, Autodesk Fusion's physics engine computes full rigid-body mass properties—including the **inertia tensor**, **principal moments of inertia** (eigenvalues), and **principal axis directions** (eigenvectors). 
+
+However, Fusion's standard user interface hides most of this visual data:
+* **What the UI shows:** It lets you toggle a visual marker for the **Center of Mass** (`Inspect > Center of Mass`) and lists raw inertia numbers as text inside the body's **Properties** menu. It does **not** have a built-in button to render the 3D principal axes in the viewport.
+* **What the API unlocks:** Using Python (`body.getPhysicalProperties()`), your script taps directly into Fusion's internal calculation engine, extracts the hidden unit vectors (`axis1, axis2, axis3`), and converts them into physical 3D sketch lines passing through the Center of Mass.
+
+---
+
+## 2. Core API Architecture & Syntax
+
+### App & Workspace Connection
+Every Fusion script connects to the main application, grabs the user interface for prompts/alerts, and casts the active workspace into a 3D CAD `Design`:
+
+```python
+app = adsk.core.Application.get()
+ui  = app.userInterface
+
+# Cast the generic active workspace into a 3D Design workspace to unlock CAD methods
+design = adsk.fusion.Design.cast(app.activeProduct)
+
+# Access the top-level component in the Browser tree
+root = design.rootComponent
+```
+
+### User Selection & Safe Exit
+Use `ui.selectEntity()` with a string filter to let the user click geometry in the viewport, then unpack and cast `.entity` to its specific CAD type:
+
+```python
+selection = ui.selectEntity("Select a body", "SolidBodies")
+
+# Exit the run() function immediately if the user presses Esc
+if not selection:
+    return
+
+# Extract the clicked object and cast it as a 3D solid body (BRepBody)
+body = adsk.fusion.BRepBody.cast(selection.entity)
+```
+*Common selection filters:* `'SolidBodies'`, `'Faces'`, `'PlanarFaces'`, `'Edges'`, `'Vertices'`, `'Sketches'`, `'ConstructionPlanes'`.
+
+---
+
+## 3. Extracting Mass Properties & Principal Vectors
+
+Calling `getPhysicalProperties()` computes the mass data and exposes both the balance point and the eigenvector directions:
+
+```python
+properties = body.getPhysicalProperties(adsk.fusion.CalculationAccuracy.VeryHighCalculationAccuracy)
+
+# 1. Starting location: Center of Mass (Point3D with .x, .y, .z)
+com = properties.centerOfMass
+
+# 2. Pure directions: Unit vectors (Vector3D with .x, .y, .z)
+success, axis1, axis2, axis3 = properties.getPrincipalAxes()
+```
+* **Why `com` is required:** The principal axes returned by `getPrincipalAxes()` are unit vectors (length = `1`) representing pure direction without a starting point. You must anchor them to `com` so the lines pass through the body's balance point rather than the CAD origin `(0, 0, 0)`.
+
+---
+
+## 4. Drawing 3D Lines in a Sketch
+
+### Internal Units Rule
+**Autodesk Fusion's API always uses centimeters (`cm`) internally**, regardless of your document's display units (`mm`, `in`, etc.).
+* `Length = 40.0` in Python equals `40.0 cm` (`400 mm`).
+
+### Vector Math & Coordinate Space Conversion
+To draw an axis line centered on `com`, step backward and forward along the unit vector using \(\mathbf{P} = \mathbf{P}_{\text{com}} \pm L \cdot \hat{\mathbf{v}}\). 
+
+Because `Point3D.create()` defines coordinates in **World Space** while `addByTwoPoints()` draws inside a **Sketch Space**, wrap points in `sketch.modelToSketchSpace()` so Fusion renders them accurately in 3D:
+
+```python
+# Every sketch requires a base plane anchor (even when drawing 3D points)
+sketch = root.sketches.add(root.xYConstructionPlane)
+sketch.name = "Principal axes"
+Length = 40.0  # 40 cm = 400 mm half-length
+
+for axis in [axis1, axis2, axis3]:
+    start_pt = adsk.core.Point3D.create(
+        com.x - (axis.x * Length),
+        com.y - (axis.y * Length),
+        com.z - (axis.z * Length)
+    )
+    end_pt = adsk.core.Point3D.create(
+        com.x + (axis.x * Length),
+        com.y + (axis.y * Length),
+        com.z + (axis.z * Length)
+    )
+    
+    # Convert 3D world coordinates into sketch space before drawing
+    sketch.sketchLines.addByTwoPoints(
+        sketch.modelToSketchSpace(start_pt),
+        sketch.modelToSketchSpace(end_pt)
+    )
+```
+
+---
+
+## 5. Debugging & Script Structure Notes
+* **`def run(_context: str):`** The entry point Fusion calls when you click **Run**. `_context` is passed internally by Fusion's C++ engine; the leading underscore tells Python/VS Code it is intentionally unused.
+* **`try...except` & `app.log(...)`:** Any runtime error inside `try:` is caught and printed quietly to Fusion's **TEXT COMMANDS** window (`File > View > Show Text Commands`) via `traceback.format_exc()`.
